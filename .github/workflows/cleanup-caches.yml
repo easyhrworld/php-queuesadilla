@@ -1,0 +1,79 @@
+name: Weekly Actions cache cleanup
+
+on:
+  schedule:
+    - cron: '30 3 * * 0' # Sunday 09:00 IST
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: weekly-cache-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.repository_owner == 'easyhrworld'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Delete caches unused for more than seven days
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import datetime as dt
+          import json
+          import os
+          import subprocess
+          import sys
+
+          cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7)
+
+          def pages(path):
+              data = subprocess.check_output(["gh", "api", "--paginate", "--slurp", path])
+              return json.loads(data)
+
+          def stale(cache):
+              try:
+                  accessed = dt.datetime.fromisoformat(cache["last_accessed_at"].replace("Z", "+00:00"))
+                  return accessed < cutoff
+              except (ValueError, TypeError, AttributeError, KeyError):
+                  return False
+
+          def candidates(path):
+              return {c["id"]: c["size_in_bytes"] for page in pages(path + "?per_page=100")
+                      for c in page["actions_caches"] if stale(c)}
+
+          def clean(repo):
+              path = f"repos/{repo}/actions/caches"
+              old = candidates(path)
+              if not old:
+                  return 0, 0
+              confirmed = candidates(path)
+              deleted = {}
+              for cid in sorted(old.keys() & confirmed.keys()):
+                  result = subprocess.run(["gh", "api", "--method", "DELETE", f"{path}/{int(cid)}"])
+                  if result.returncode == 0:
+                      deleted[cid] = confirmed[cid]
+              if candidates(path):
+                  raise RuntimeError("Stale caches remain after cleanup")
+              return len(deleted), sum(deleted.values())
+
+          repos = [os.environ["GITHUB_REPOSITORY"]]
+          failed = []
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"Last accessed before {cutoff.isoformat()}\n", file=summary)
+              print("| Repository | Caches deleted | Bytes freed |\n|---|---:|---:|", file=summary)
+              for repo in repos:
+                  try:
+                      count, size = clean(repo)
+                      print(f"{repo}: deleted {count} caches, freed {size} bytes")
+                      print(f"| {repo} | {count} | {size} |", file=summary)
+                  except Exception as error:
+                      failed.append(repo)
+                      print(f"::error::{repo} cleanup failed: {error}")
+                      print(f"| {repo} | failed | unknown |", file=summary)
+          if failed:
+              sys.exit(1)
